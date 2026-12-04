@@ -68,6 +68,7 @@ pub struct H264Encoder {
     started: bool,
     pending_rate: Option<(u32, u32, u32)>,
     rate_control: u32,
+    use_packed_headers: bool,
 }
 
 impl H264Encoder {
@@ -88,16 +89,15 @@ impl H264Encoder {
             )));
         }
         let rate_control = pick_rate_control(display, caps);
-        let config = Config::new(
-            display,
-            Caps::PROFILE,
-            entrypoint,
-            &[
-                (va::VAConfigAttribRTFormat, va::VA_RT_FORMAT_YUV420),
-                (va::VAConfigAttribRateControl, rate_control),
-                (va::VAConfigAttribEncPackedHeaders, Caps::PACKED_HEADERS),
-            ],
-        )?;
+        let use_packed_headers = caps.uses_packed_headers();
+        let mut attribs = vec![
+            (va::VAConfigAttribRTFormat, va::VA_RT_FORMAT_YUV420),
+            (va::VAConfigAttribRateControl, rate_control),
+        ];
+        if use_packed_headers {
+            attribs.push((va::VAConfigAttribEncPackedHeaders, Caps::PACKED_HEADERS));
+        }
+        let config = Config::new(display, Caps::PROFILE, entrypoint, &attribs)?;
         let input = Surface::new_nv12(display, cw, ch, UsageHint::Encoder)?;
         let recon = [
             Surface::new_nv12(display, cw, ch, UsageHint::Encoder)?,
@@ -126,6 +126,7 @@ impl H264Encoder {
             entrypoint = crate::display::entrypoint_name(entrypoint),
             coded = format!("{cw}x{ch}"),
             coded_buffer = size,
+            packed_headers = use_packed_headers,
             "va-api encoder"
         );
         Ok(Self {
@@ -150,6 +151,7 @@ impl H264Encoder {
             started: false,
             pending_rate: None,
             rate_control,
+            use_packed_headers,
         })
     }
 
@@ -214,7 +216,7 @@ impl H264Encoder {
         if !self.started || rate_change.is_some() {
             buffers.extend(self.rate_params()?);
         }
-        if idr {
+        if idr && self.use_packed_headers {
             buffers.extend(packed_header(
                 ctx,
                 va::VAEncPackedHeaderSequence,
@@ -243,16 +245,18 @@ impl H264Encoder {
             disable_deblocking_filter_idc: 1,
             ..Default::default()
         };
-        let bits = write_slice_header(&header, &self.sps, &self.pps);
-        let header_bits = bits.bit_len();
-        let mut slice_nal = vec![0, 0, 0, 1, 3 << 5 | header.nal_type];
-        slice_nal.extend(bits.into_bytes());
-        buffers.extend(packed_header(
-            ctx,
-            va::VAEncPackedHeaderSlice,
-            &slice_nal,
-            Some(5 * 8 + header_bits),
-        )?);
+        if self.use_packed_headers {
+            let bits = write_slice_header(&header, &self.sps, &self.pps);
+            let header_bits = bits.bit_len();
+            let mut slice_nal = vec![0, 0, 0, 1, 3 << 5 | header.nal_type];
+            slice_nal.extend(bits.into_bytes());
+            buffers.extend(packed_header(
+                ctx,
+                va::VAEncPackedHeaderSlice,
+                &slice_nal,
+                Some(5 * 8 + header_bits),
+            )?);
+        }
         buffers.push(Buffer::new(
             ctx,
             va::VAEncSliceParameterBufferType,
@@ -286,7 +290,7 @@ impl H264Encoder {
 
     /// Wait for a submitted encode and collect its access unit.
     pub fn finish(&mut self, pending: PendingEncode) -> Result<EncodedPacket> {
-        let (slice, status) = self.coded.read_coded()?;
+        let (slice, status) = self.coded.read_coded(&self.input)?;
         let failed = va::VA_CODED_BUF_STATUS_BAD_BITSTREAM
             | va::VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW
             | va::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK;
@@ -295,9 +299,22 @@ impl H264Encoder {
                 "encode failed with coded buffer status {status:#x}"
             )));
         }
+        let units = nal_units(&slice);
+        if !self.use_packed_headers {
+            // Remember the SPS/PPS emitted by a stateful driver so a later
+            // IDR that omits them gets the matching parameter sets, not the
+            // synthetic ones built for stateless drivers.
+            for n in &units {
+                if n.nal_type == NAL_SPS {
+                    self.sps_nal = [&[0, 0, 0, 1][..], n.data].concat();
+                } else if n.nal_type == NAL_PPS {
+                    self.pps_nal = [&[0, 0, 0, 1][..], n.data].concat();
+                }
+            }
+        }
         let mut data =
             Vec::with_capacity(slice.len() + self.sps_nal.len() + self.pps_nal.len() + 4);
-        let has_sps = nal_units(&slice).iter().any(|n| n.nal_type == NAL_SPS);
+        let has_sps = units.iter().any(|n| n.nal_type == NAL_SPS);
         if pending.idr && !has_sps {
             data.extend_from_slice(&self.sps_nal);
             data.extend_from_slice(&self.pps_nal);
