@@ -299,30 +299,13 @@ impl H264Encoder {
                 "encode failed with coded buffer status {status:#x}"
             )));
         }
-        let units = nal_units(&slice);
-        if !self.use_packed_headers {
-            // Remember the SPS/PPS emitted by a stateful driver so a later
-            // IDR that omits them gets the matching parameter sets, not the
-            // synthetic ones built for stateless drivers.
-            for n in &units {
-                if n.nal_type == NAL_SPS {
-                    self.sps_nal = [&[0, 0, 0, 1][..], n.data].concat();
-                } else if n.nal_type == NAL_PPS {
-                    self.pps_nal = [&[0, 0, 0, 1][..], n.data].concat();
-                }
-            }
-        }
-        let mut data =
-            Vec::with_capacity(slice.len() + self.sps_nal.len() + self.pps_nal.len() + 4);
-        let has_sps = units.iter().any(|n| n.nal_type == NAL_SPS);
-        if pending.idr && !has_sps {
-            data.extend_from_slice(&self.sps_nal);
-            data.extend_from_slice(&self.pps_nal);
-        }
-        if !has_start_code(&slice[..slice.len().min(5)]) {
-            data.extend_from_slice(&[0, 0, 0, 1]);
-        }
-        data.extend_from_slice(&slice);
+        let data = assemble_access_unit(
+            &slice,
+            pending.idr,
+            self.use_packed_headers,
+            &mut self.sps_nal,
+            &mut self.pps_nal,
+        );
         Ok(EncodedPacket {
             keyframe: pending.idr,
             data,
@@ -565,6 +548,40 @@ fn pick_rate_control(display: &Display, caps: &Caps) -> u32 {
     choice
 }
 
+/// Assemble an encoded access unit from the driver's coded buffer bytes.
+/// On stateful drivers (`!use_packed_headers`), caches any SPS/PPS emitted by
+/// the driver so subsequent keyframes that omit parameter sets prepend the
+/// driver's matching headers rather than the synthetic defaults.
+fn assemble_access_unit(
+    slice: &[u8],
+    idr: bool,
+    use_packed_headers: bool,
+    sps_nal: &mut Vec<u8>,
+    pps_nal: &mut Vec<u8>,
+) -> Vec<u8> {
+    let units = nal_units(slice);
+    if !use_packed_headers {
+        for n in &units {
+            if n.nal_type == NAL_SPS {
+                *sps_nal = [&[0, 0, 0, 1][..], n.data].concat();
+            } else if n.nal_type == NAL_PPS {
+                *pps_nal = [&[0, 0, 0, 1][..], n.data].concat();
+            }
+        }
+    }
+    let mut data = Vec::with_capacity(slice.len() + sps_nal.len() + pps_nal.len() + 4);
+    let has_sps = units.iter().any(|n| n.nal_type == NAL_SPS);
+    if idr && !has_sps {
+        data.extend_from_slice(sps_nal);
+        data.extend_from_slice(pps_nal);
+    }
+    if !has_start_code(&slice[..slice.len().min(5)]) {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+    }
+    data.extend_from_slice(slice);
+    data
+}
+
 fn use_i965_vbr(vendor: &str, supported: u32) -> bool {
     vendor.contains("i965")
         && vendor.to_ascii_lowercase().contains("haswell")
@@ -595,5 +612,49 @@ mod driver_tests {
             "Intel i965 driver for Intel(R) Haswell",
             va::VA_RC_CBR
         ));
+    }
+
+    #[test]
+    fn stateful_encoder_reuses_firmware_sps_pps_on_later_keyframes() {
+        let mut sps_nal = vec![0, 0, 0, 1, 0x67, 0x01, 0x02];
+        let mut pps_nal = vec![0, 0, 0, 1, 0x68, 0x03, 0x04];
+
+        let fw_sps = [0, 0, 0, 1, 0x67, 0xaa, 0xbb, 0xcc];
+        let fw_pps = [0, 0, 0, 1, 0x68, 0xdd, 0xee];
+        let idr_slice = [0, 0, 0, 1, 0x65, 0x88, 0x99];
+        let p_slice = [0, 0, 0, 1, 0x41, 0x77, 0x66];
+
+        // First IDR carries firmware SPS/PPS: returned unchanged and cached.
+        let first_idr = [&fw_sps[..], &fw_pps[..], &idr_slice[..]].concat();
+        let out1 = assemble_access_unit(&first_idr, true, false, &mut sps_nal, &mut pps_nal);
+        assert_eq!(out1, first_idr);
+        assert_eq!(sps_nal, fw_sps);
+        assert_eq!(pps_nal, fw_pps);
+
+        // Inter-frame does not prepend parameter sets.
+        let out_p = assemble_access_unit(&p_slice, false, false, &mut sps_nal, &mut pps_nal);
+        assert_eq!(out_p, p_slice);
+
+        // Later IDR omitting SPS/PPS prepends the cached firmware headers, not
+        // the synthetic defaults.
+        let out2 = assemble_access_unit(&idr_slice, true, false, &mut sps_nal, &mut pps_nal);
+        assert_eq!(out2, first_idr);
+    }
+
+    #[test]
+    fn stateless_encoder_keeps_synthetic_sps_pps() {
+        let synthetic_sps = vec![0, 0, 0, 1, 0x67, 0x01, 0x02];
+        let synthetic_pps = vec![0, 0, 0, 1, 0x68, 0x03, 0x04];
+        let mut sps_nal = synthetic_sps.clone();
+        let mut pps_nal = synthetic_pps.clone();
+
+        let idr_slice = [0, 0, 0, 1, 0x65, 0x88, 0x99];
+        let out = assemble_access_unit(&idr_slice, true, true, &mut sps_nal, &mut pps_nal);
+        assert_eq!(
+            out,
+            [&synthetic_sps[..], &synthetic_pps[..], &idr_slice[..]].concat()
+        );
+        assert_eq!(sps_nal, synthetic_sps);
+        assert_eq!(pps_nal, synthetic_pps);
     }
 }
